@@ -718,6 +718,8 @@ pub struct Batch<E: Engine> {
     pub ngm: SpecLen,
     pub ring: Ring,
     cost: Cost,
+    pld_ok: [f64; MAX_SLOTS],
+    pld_tot: [f64; MAX_SLOTS],
     pub sl: Vec<SpecLen>,
     pub round_no: i64,
     pub cur_round: i64,
@@ -763,6 +765,8 @@ impl<E: Engine> Batch<E> {
             ngm: SpecLen::default(),
             ring: Ring::default(),
             cost,
+            pld_ok: [3.0; MAX_SLOTS],
+            pld_tot: [3.5; MAX_SLOTS],
             sl: vec![SpecLen::default(); slots],
             round_no: 0,
             cur_round: -1,
@@ -1194,10 +1198,16 @@ impl<E: Engine> Batch<E> {
         let mut prob = [[0.0f64; DFL_B]; MAX_SLOTS];
         let mut avail = [0i32; MAX_SLOTS];
         let mut ng_used = [[false; DFL_B]; MAX_SLOTS];
+        let mut pld_used = [[false; DFL_B]; MAX_SLOTS];
         if wf {
-            self.shared_pool(act, &mut pool, &mut prob, &mut avail, &mut ng_used);
+            self.shared_pool_pld(act, &mut pool, &mut prob, &mut avail, &mut ng_used, &mut pld_used);
+            let has_pld = act.iter().any(|&q| {
+                let qu = q as usize;
+                let lim = avail[qu].clamp(0, DFL_B as i32 - 1) as usize;
+                pld_used[qu][1..=lim].iter().any(|&v| v)
+            });
             // Waterfill supersedes KStopB's threshold/explore choices: all widths are captured.
-            self.kwaterfill(act, &prob, &avail, &mut kq);
+            self.kwaterfill_pld(act, &prob, &avail, &mut kq, has_pld);
         } else if solo {
             kq[act[0] as usize] = self.kverify(act[0], &mut pe);
         } else if mtp_on && self.ks.b.mode != 0 {
@@ -1257,6 +1267,15 @@ impl<E: Engine> Batch<E> {
                     if ng_used[qu][j] {
                         s.ngram_drafted += 1;
                         s.ngram_acc += (j <= a as usize) as i64;
+                    }
+                }
+            }
+            if wf {
+                let lim = (kv as usize).min(a as usize + 1);
+                for j in 1..=lim {
+                    if pld_used[qu][j] {
+                        self.pld_ok[qu] = self.pld_ok[qu] * 0.85 + if j <= a as usize { 1.0 } else { 0.0 };
+                        self.pld_tot[qu] = self.pld_tot[qu] * 0.85 + 1.0;
                     }
                 }
             }
@@ -1368,11 +1387,65 @@ impl<E: Engine> Batch<E> {
         } else { p.clamp(0.0, 1.0) }
     }
 
-    /// Build a coherent prefix. An n-gram may replace a weaker head proposal or extend its
-    /// tail. Once it diverges, later MTP tokens no longer have this prefix and are unavailable.
+    /// Deterministic in-context prompt-lookup suffix match over the last 32K tokens (zero heap allocations).
+    fn pld_match(tokens: &[i32], max_k: usize) -> (usize, usize, [i32; DFL_B]) {
+        let mut out = [0i32; DFL_B];
+        let limit = max_k.min(DFL_B - 1);
+        if limit == 0 || tokens.len() < 5 {
+            return (0, 0, out);
+        }
+        let len = tokens.len();
+        let win_start = len.saturating_sub(32768);
+        for n in (4..=6usize).rev() {
+            if len <= n + win_start {
+                continue;
+            }
+            let suf = &tokens[len - n..len];
+            let first = suf[0];
+            if !suf.iter().any(|&t| t != first) {
+                continue;
+            }
+            let mut i = len - n - 1;
+            loop {
+                if tokens[i] == first && &tokens[i..i + n] == suf {
+                    let avail = (len - (i + n)).min(limit);
+                    if avail > 0 {
+                        out[1..=avail].copy_from_slice(&tokens[i + n..i + n + avail]);
+                        return (n, avail, out);
+                    }
+                }
+                if i == win_start {
+                    break;
+                }
+                i -= 1;
+            }
+        }
+        (0, 0, out)
+    }
+
+    fn pld_prob(&self, q: usize, n: usize, j: usize) -> f64 {
+        let (base, decay): (f64, f64) = match n {
+            5.. => (0.92, 0.95),
+            4 => (0.84, 0.92),
+            _ => (0.68, 0.88),
+        };
+        let scale = (self.pld_ok[q] / self.pld_tot[q]).clamp(0.15, 1.0);
+        (base * decay.powi((j - 1) as i32) * scale).clamp(0.0, 1.0)
+    }
+
+    /// Build a coherent prefix. An n-gram or in-context PLD match may boost, replace, or extend MTP drafts.
+    #[allow(dead_code)]
     fn shared_pool(&self, act: &[i32], tok: &mut [[i32; DFL_B]; MAX_SLOTS],
                    prob: &mut [[f64; DFL_B]; MAX_SLOTS], avail: &mut [i32; MAX_SLOTS],
                    ng_used: &mut [[bool; DFL_B]; MAX_SLOTS]) {
+        let mut pld_dummy = [[false; DFL_B]; MAX_SLOTS];
+        self.shared_pool_pld(act, tok, prob, avail, ng_used, &mut pld_dummy);
+    }
+
+    fn shared_pool_pld(&self, act: &[i32], tok: &mut [[i32; DFL_B]; MAX_SLOTS],
+                       prob: &mut [[f64; DFL_B]; MAX_SLOTS], avail: &mut [i32; MAX_SLOTS],
+                       ng_used: &mut [[bool; DFL_B]; MAX_SLOTS],
+                       pld_used: &mut [[bool; DFL_B]; MAX_SLOTS]) {
         for &q in act {
             let q = q as usize;
             let x = &self.st[q];
@@ -1383,23 +1456,66 @@ impl<E: Engine> Batch<E> {
             let start = x.tokens.len().saturating_sub(crate::ngram::NMAX);
             let mut len = x.tokens.len() - start;
             ctx[..len].copy_from_slice(&x.tokens[start..]);
+            let (pld_n, pld_len, pld_tok) = if self.ng.t.is_some() {
+                Self::pld_match(&x.tokens, cap)
+            } else {
+                (0, 0, [0i32; DFL_B])
+            };
             let mut same = true;
+            let mut pld_same = pld_n >= 4 && pld_len > 0;
             for j in 1..=cap {
                 let mp = if same && j <= mtp { Some((x.d[j], self.shared_prob(q, j, self.wf_lp[q][j]))) } else { None };
                 let np = self.ng.t.as_ref().and_then(|t| {
                     if j > self.ng.kmax as usize { return None; }
                     t.next(&ctx[..len]).map(|(v, p)| (v, t.conf(p).clamp(0.0, 1.0)))
                 });
-                let (v, p, ng) = match (mp, np) {
-                    (Some((_, p)), Some((n, c))) if c > p => (n, c, true),
-                    (Some((v, p)), _) => (v, p, false),
-                    (None, Some((n, c))) => (n, c, true),
-                    (None, None) => break,
+                let pp = if pld_same && j <= pld_len {
+                    Some((pld_tok[j], self.pld_prob(q, pld_n, j)))
+                } else {
+                    None
+                };
+                let (v, p, ng, used_pld) = match (mp, np, pp) {
+                    (Some((mv, mp_p)), np_opt, Some((pv, pp_p))) if mv == pv => {
+                        let boosted = mp_p.max(pp_p);
+                        if let Some((nv, np_p)) = np_opt {
+                            if np_p > boosted { (nv, np_p, true, false) } else { (mv, boosted, false, true) }
+                        } else {
+                            (mv, boosted, false, true)
+                        }
+                    }
+                    (Some((mv, mp_p)), Some((nv, np_p)), Some((pv, pp_p))) => {
+                        if np_p > mp_p && (pld_n < 4 || np_p >= pp_p) {
+                            (nv, np_p, true, false)
+                        } else if pld_n >= 4 && pp_p > mp_p + 0.05 {
+                            (pv, pp_p, true, true)
+                        } else {
+                            (mv, mp_p, false, false)
+                        }
+                    }
+                    (Some((mv, mp_p)), Some((nv, np_p)), None) => {
+                        if np_p > mp_p { (nv, np_p, true, false) } else { (mv, mp_p, false, false) }
+                    }
+                    (Some((mv, mp_p)), None, Some((pv, pp_p))) => {
+                        if pld_n >= 4 && pp_p > mp_p + 0.05 {
+                            (pv, pp_p, true, true)
+                        } else {
+                            (mv, mp_p, false, false)
+                        }
+                    }
+                    (Some((mv, mp_p)), None, None) => (mv, mp_p, false, false),
+                    (None, Some((nv, np_p)), Some((pv, pp_p))) => {
+                        if pp_p >= np_p { (pv, pp_p, true, true) } else { (nv, np_p, true, false) }
+                    }
+                    (None, Some((nv, np_p)), None) => (nv, np_p, true, false),
+                    (None, None, Some((pv, pp_p))) => (pv, pp_p, true, true),
+                    (None, None, None) => break,
                 };
                 tok[q][j] = v;
                 prob[q][j] = p;
                 ng_used[q][j] = ng;
+                pld_used[q][j] = used_pld;
                 same = same && j <= mtp && v == x.d[j];
+                pld_same = pld_same && j <= pld_len && v == pld_tok[j];
                 ctx[len] = v;
                 len += 1;
                 avail[q] = j as i32;
@@ -1407,7 +1523,17 @@ impl<E: Engine> Batch<E> {
         }
     }
 
-    fn shared_verify_ms(&self, m: i32) -> f64 { self.cost.main0 + self.cost.main_row * m as f64 }
+    #[allow(dead_code)]
+    fn shared_verify_ms(&self, m: i32) -> f64 { self.shared_verify_ms_pld(m, false) }
+
+    fn shared_verify_ms_pld(&self, m: i32, has_pld: bool) -> f64 {
+        if has_pld && !self.cost.flash {
+            let mf = m as f64;
+            if m <= 8 { 41.0 + 4.9 * mf } else { 80.2 + 1.9 * (mf - 8.0) }
+        } else {
+            self.cost.main0 + self.cost.main_row * m as f64
+        }
+    }
 
     fn draft_chain_ms(&self, act: &[i32], k: i32) -> f64 {
         if self.k == 0 { return 0.0; }
@@ -1419,6 +1545,11 @@ impl<E: Engine> Batch<E> {
     /// Strict comparisons retain the earlier act entry on ties and the smaller width on plateaus.
     fn kwaterfill(&self, act: &[i32], prob: &[[f64; DFL_B]; MAX_SLOTS], avail: &[i32; MAX_SLOTS],
                   out: &mut [i32; MAX_SLOTS]) -> f64 {
+        self.kwaterfill_pld(act, prob, avail, out, false)
+    }
+
+    fn kwaterfill_pld(&self, act: &[i32], prob: &[[f64; DFL_B]; MAX_SLOTS], avail: &[i32; MAX_SLOTS],
+                      out: &mut [i32; MAX_SLOTS], has_pld: bool) -> f64 {
         let mut kq = [0; MAX_SLOTS];
         let mut reach = [1.0; MAX_SLOTS];
         let mut expected = [0.0; 65];
@@ -1439,7 +1570,7 @@ impl<E: Engine> Batch<E> {
         loop {
             expected[m as usize] = e;
             let depth = act.iter().map(|&q| kq[q as usize].min(self.k)).max().unwrap_or(0).max(1);
-            let ms = self.shared_verify_ms(m) + self.draft_chain_ms(act, depth);
+            let ms = self.shared_verify_ms_pld(m, has_pld) + self.draft_chain_ms(act, depth);
             let rate = expected[m as usize] / ms;
             if best < 0.0 || rate > best * (1.0 + self.wf_margin) {
                 best = rate;
@@ -1615,8 +1746,8 @@ impl<E: Engine> Batch<E> {
             dr[..n].copy_from_slice(&src[..n]);
         }
         let mut nd = [0i32; DFL_B];
-        let (mut ne, mut de) = (0.0, 0.0);
-        let nk = if self.ng.t.is_some() { self.ngram_pick(q, base, m, k, &mut nd, &mut ne, &mut de) } else { 0 };
+        let (mut ne, mut de, mut solo_pld) = (0.0, 0.0, false);
+        let nk = if self.ng.t.is_some() { self.ngram_pick_with_pld(q, base, m, k, &mut nd, &mut ne, &mut de, &mut solo_pld) } else { 0 };
         let kd = k;
         if nk != 0 {
             dr[..DFL_B].copy_from_slice(&nd);
@@ -1654,6 +1785,13 @@ impl<E: Engine> Batch<E> {
                 self.ngm.observe(k, a, lp, 0.0);
             } else {
                 self.ngd.observe(k, a, lp, 0.0);
+            }
+        }
+        if solo_pld && nk > 0 {
+            let lim = (nk as usize).min(a as usize + 1);
+            for j in 1..=lim {
+                self.pld_ok[qu] = self.pld_ok[qu] * 0.85 + if j <= a as usize { 1.0 } else { 0.0 };
+                self.pld_tot[qu] = self.pld_tot[qu] * 0.85 + 1.0;
             }
         }
         if nk != 0 {
@@ -1878,26 +2016,60 @@ impl<E: Engine> Batch<E> {
     /// GR8_NGRAM: the table's chain after tokens[0..=base] when it promises more tokens per verify ms than the
     /// drafter's k drafts: its length (0: the drafter's), the chain in nd[1..], the expected tokens of both
     #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
     fn ngram_pick(&self, q: i32, base: i32, m: bool, k: i32, nd: &mut [i32; DFL_B], ne: &mut f64, de: &mut f64) -> i32 {
+        let mut dummy = false;
+        self.ngram_pick_with_pld(q, base, m, k, nd, ne, de, &mut dummy)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ngram_pick_with_pld(&self, q: i32, base: i32, m: bool, k: i32, nd: &mut [i32; DFL_B], ne: &mut f64, de: &mut f64, used_pld: &mut bool) -> i32 {
         // Some runtimes only enabled the table for shared rounds; keep their solo behavior.
         if self.waterfill && self.wf_ng_shared_only { return 0; }
-        let x = &self.st[q as usize];
+        let qu = q as usize;
+        let x = &self.st[qu];
         let Some(t) = &self.ng.t else { return 0 };
+        *used_pld = false;
+        let hist = &x.tokens[..(base + 1) as usize];
         let mut c = [0.0f64; DFL_B];
-        let n = t.chain(&x.tokens[..(base + 1) as usize], self.ng.kmax as usize, nd, &mut c) as i32;
-        if n < self.ng.kmin {
-            return 0;
-        }
-        let (mut bk, mut e, mut s, mut br) = (0, 1.0, 1.0, -1.0);
-        for j in 1..=n {
-            s *= c[j as usize];
-            e += s;
-            let r = e / self.dsl.verify_ms(j + 1);
-            if j >= self.ng.kmin && r > br * (1.0 + 1e-9) {
-                br = r;
-                bk = j;
-                *ne = e;
+        let n = t.chain(hist, self.ng.kmax as usize, nd, &mut c) as i32;
+        let (mut bk, mut br) = (0, -1.0);
+        if n >= self.ng.kmin {
+            let (mut e, mut s) = (1.0, 1.0);
+            for j in 1..=n {
+                s *= c[j as usize];
+                e += s;
+                let r = e / self.dsl.verify_ms(j + 1);
+                if j >= self.ng.kmin && r > br * (1.0 + 1e-9) {
+                    br = r;
+                    bk = j;
+                    *ne = e;
+                }
             }
+        }
+        let (pld_n, pld_len, pld_tok) = Self::pld_match(hist, self.ng.kmax as usize);
+        if pld_n >= 4 && pld_len as i32 >= self.ng.kmin {
+            let (mut e, mut s, mut pk, mut pr, mut pe) = (1.0, 1.0, 0, -1.0, 0.0);
+            for j in 1..=(pld_len as i32) {
+                s *= self.pld_prob(qu, pld_n, j as usize);
+                e += s;
+                let r = e / self.dsl.verify_ms(j + 1);
+                if j >= self.ng.kmin && r > pr * (1.0 + 1e-9) {
+                    pr = r;
+                    pk = j;
+                    pe = e;
+                }
+            }
+            if pk > 0 && pr > br {
+                br = pr;
+                bk = pk;
+                *ne = pe;
+                nd[1..=pld_len].copy_from_slice(&pld_tok[1..=pld_len]);
+                *used_pld = true;
+            }
+        }
+        if bk == 0 {
+            return 0;
         }
         let mut ed = 0.0;
         let est = if m { &self.ngm } else { &self.ngd };
@@ -1906,6 +2078,7 @@ impl<E: Engine> Batch<E> {
         if br > ed / self.dsl.verify_ms(k + 1) * (1.0 + self.ng.margin) {
             bk
         } else {
+            *used_pld = false;
             0
         }
     }
@@ -2276,6 +2449,8 @@ impl<E: Engine> Batch<E> {
         let x = &mut self.st[qu];
         x.reset();
         self.wf_lp[qu] = [f32::NAN; DFL_B];
+        self.pld_ok[qu] = 3.0;
+        self.pld_tot[qu] = 3.5;
         x.first = p.first;
         x.chunk = p.chunk;
         x.n_gen = p.n_gen;
@@ -2558,6 +2733,8 @@ pub(crate) mod tests {
             ngm: _,
             ring: _,
             cost: _,
+            pld_ok: _,
+            pld_tot: _,
             sl: _,
             round_no: _,
             cur_round: _,
@@ -3060,5 +3237,39 @@ pub(crate) mod tests {
         counting::COUNTING.with(|c| c.set(false));
         assert_eq!(counting::ALLOCS.with(|a| a.get()), 0);
         assert_eq!(b.stats[3].rounds, 550);
+    }
+
+    #[test]
+    fn pld_match_and_flat_moe_waterfill() {
+        let mut toks = vec![10, 20, 30, 40, 50, 100, 101, 102, 103, 999, 100, 101, 102, 103];
+        let (n, avail, out) = Batch::<Fake>::pld_match(&toks, 7);
+        assert_eq!(n, 4);
+        assert_eq!(avail, 5);
+        assert_eq!(&out[1..=5], &[999, 100, 101, 102, 103]);
+        // Uniform-token run should be skipped to prevent degenerate loops
+        toks.extend_from_slice(&[7, 7, 7, 7, 7, 7, 7]);
+        let (n2, avail2, _) = Batch::<Fake>::pld_match(&toks, 7);
+        assert_eq!((n2, avail2), (0, 0));
+        // 3-token-only repeat must be ignored (requires n >= 4)
+        let toks3 = vec![201, 202, 203, 999, 201, 202, 203];
+        let (n3, avail3, _) = Batch::<Fake>::pld_match(&toks3, 7);
+        assert_eq!((n3, avail3), (0, 0));
+
+        let (mut b, act) = shared_fixture(4, 32);
+        // Set up shared suffix in slot 0 prompt/tokens and an empty ngram table
+        b.ngram(NgramSrc { t: Some(NgramTable::default()), kmax: 7, ..NgramSrc::default() }).unwrap();
+        b.st[0].tokens = vec![11, 12, 13, 14, 15, 501, 502, 503, 504, 11, 12, 13, 14, 15];
+        b.st[0].d[1] = 501;
+        b.st[0].d[2] = 502;
+        b.st[0].d[3] = 503;
+        let mut tok = [[0; DFL_B]; MAX_SLOTS];
+        let mut p = [[0.0; DFL_B]; MAX_SLOTS];
+        let mut av = [0; MAX_SLOTS];
+        let mut ng = [[false; DFL_B]; MAX_SLOTS];
+        let mut pld = [[false; DFL_B]; MAX_SLOTS];
+        b.shared_pool_pld(&act, &mut tok, &mut p, &mut av, &mut ng, &mut pld);
+        assert!(av[0] >= 4, "expected PLD tail extension past MTP-3, got {}", av[0]);
+        assert_eq!(&tok[0][4..=6], &[504, 11, 12]);
+        assert!(pld[0][1..=6].iter().any(|&v| v));
     }
 }
