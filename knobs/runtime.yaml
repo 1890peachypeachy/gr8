@@ -71,6 +71,16 @@ knobs:
       EL6 (#154): build g6m4's fabrics and S2 control bootstrap from a g6::FabricPool group (mesh only, at least 2 ranks)
       and tear down the group's fabrics cleanly via Fabric::close() at exit. 0 = off (direct Fabric::init, unchanged),
       1 = on with the default pool control port (18800), 1024..65535 = on with that explicit pool control port.
+  GR8_FABRIC_TC:
+    scope: agree
+    kind: int
+    default: "0"
+    values: "0..255"
+    doc: >-
+      IP traffic class (the whole TOS byte, DSCP << 2 | ECN) that the fabric's RC queue pairs send with. 0 leaves the
+      traffic unmarked, as upstream does, so a switch that classifies by DSCP puts it in its best-effort queue. 106 is
+      DSCP 26 plus ECT(0), the usual lossless-RoCE class. Set it on every rank alike, and only after the NICs
+      (trust dscp, PFC on the matching priority) and the switch (DSCP 26 to a PFC-protected traffic class) are set up for it.
   GR8_GEN_CACHE:
     scope: local
     kind: path
