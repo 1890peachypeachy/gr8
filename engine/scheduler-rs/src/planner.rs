@@ -15,6 +15,18 @@ use std::time::Instant;
 
 /// DFlash2 block rows: the bonus row and 7 drafts (dflash.cuh dfl::B)
 pub const DFL_B: usize = 8;
+/// O(1) per-slot 4-gram hash table size for full-context PLD (65536 * 4 B = 256 KiB/slot, zero allocs per round)
+const PLD_HT: usize = 1 << 16;
+
+#[inline]
+fn pld_hash4(a: i32, b: i32, c: i32, d: i32) -> usize {
+    let mut h = (a as u32 as u64).wrapping_mul(0x9e3779b97f4a7c15);
+    h ^= (b as u32 as u64).wrapping_mul(0xbf58476d1ce4e5b9);
+    h = h.rotate_left(27).wrapping_mul(0x94d049bb133111eb);
+    h ^= (c as u32 as u64).wrapping_mul(0x9e3779b97f4a7c15);
+    h = h.rotate_left(31) ^ (d as u32 as u64);
+    ((h ^ (h >> 32)) as usize) & (PLD_HT - 1)
+}
 /// the drafter's window and its KV ring, positions (dfl::WIN, dfl::RING)
 pub const DFL_WIN: i32 = 2048;
 pub const DFL_RING: i32 = 4096;
@@ -720,6 +732,7 @@ pub struct Batch<E: Engine> {
     cost: Cost,
     pld_ok: [f64; MAX_SLOTS],
     pld_tot: [f64; MAX_SLOTS],
+    pld_ht: Vec<i32>,
     pub sl: Vec<SpecLen>,
     pub round_no: i64,
     pub cur_round: i64,
@@ -767,6 +780,7 @@ impl<E: Engine> Batch<E> {
             cost,
             pld_ok: [3.0; MAX_SLOTS],
             pld_tot: [3.5; MAX_SLOTS],
+            pld_ht: vec![-1i32; slots * PLD_HT],
             sl: vec![SpecLen::default(); slots],
             round_no: 0,
             cur_round: -1,
@@ -1178,6 +1192,23 @@ impl<E: Engine> Batch<E> {
         }
         let mut base = [0i32; MAX_SLOTS];
         let wf = self.waterfill && act.len() >= 2;
+        let wf_dfl = false; // C1 uses DSpine2; C2-C8 use single-pass batched MTP + O(1) 128K+ hash PLD (faster than N x 9.5ms sequential dfl_step)
+        if wf_dfl {
+            for &q in act {
+                let qu = q as usize;
+                let x = &mut self.st[qu];
+                if !x.dfl && x.force < 0 {
+                    x.dfl = true;
+                    x.mtp = false;
+                    x.lo = x.tokens.len() as i32 - 1;
+                    x.dd = [-1; DFL_B];
+                    x.dl = [f32::NAN; DFL_B];
+                    if self.stats[qu].acc.len() < DFL_B {
+                        self.stats[qu].acc.resize(DFL_B, 0);
+                    }
+                }
+            }
+        }
         let mtp_on = self.k > 0 && (wf || act.len() as i64 <= self.mtp_max_sess() as i64);
         let mut k = if mtp_on { self.k } else { 0 };
         if mtp_on && self.sess_drafts {
@@ -1208,6 +1239,29 @@ impl<E: Engine> Batch<E> {
             });
             // Waterfill supersedes KStopB's threshold/explore choices: all widths are captured.
             self.kwaterfill_pld(act, &prob, &avail, &mut kq, has_pld);
+            // For C2 DSpine2 (2 x 8 = 16 <= MX=32), let each DSpine2 slot verify its full block up to dfl_verify_cap
+            if wf_dfl {
+                let cap_p = self.dfl_verify_cap;
+                for &q in act {
+                    let qu = q as usize;
+                    let x = &self.st[qu];
+                    if x.dfl && !x.mtp && x.dd[1] >= 0 {
+                        let mut kd = avail[qu].clamp(0, DFL_B as i32 - 1);
+                        if cap_p > 0.0 {
+                            let mut keep = 1i32;
+                            for j in 2..=kd {
+                                if prob[qu][j as usize] >= cap_p {
+                                    keep = j;
+                                } else {
+                                    break;
+                                }
+                            }
+                            kd = keep;
+                        }
+                        kq[qu] = kq[qu].max(kd);
+                    }
+                }
+            }
         } else if solo {
             kq[act[0] as usize] = self.kverify(act[0], &mut pe);
         } else if mtp_on && self.ks.b.mode != 0 {
@@ -1251,7 +1305,9 @@ impl<E: Engine> Batch<E> {
                 }
             }
             aq[qu] = a;
+            let pre_len = self.st[qu].tokens.len();
             let (c, kept) = commit(&mut self.st[qu], &mut self.stats[qu], &self.tm[r0..r0 + (a + 1) as usize]);
+            self.pld_index_range(qu, pre_len.saturating_sub(3), self.st[qu].tokens.len());
             self.sl[qu].observe(kv, a, None, 0.0);
             if self.e.has_round() {
                 self.e.round(q, self.stats[qu].rounds, base[qu], a, kv)?;
@@ -1295,12 +1351,43 @@ impl<E: Engine> Batch<E> {
             self.klog(act, k, xr, &kq, &aq, &nd, &base); // the drafts' lp before the draft step replaces them
         }
         let t1 = if self.ks.log { Some(Instant::now()) } else { None };
+        let mut on_mtp = Slots::new();
+        if wf_dfl {
+            for &q in on.as_slice() {
+                let qu = q as usize;
+                if self.st[qu].dfl {
+                    let lo = self.st[qu].lo;
+                    let tok_last = *self.st[qu].tokens.last().unwrap_or(&0);
+                    let o = self.e.dfl(&DflReq {
+                        sess: q,
+                        rows: acc[qu] + 1,
+                        pos0: base[qu],
+                        tok0: tok_last,
+                        lo,
+                        query: true,
+                        phase: 0,
+                    })?;
+                    let x = &mut self.st[qu];
+                    x.dd[1..DFL_B].copy_from_slice(&o.tok[1..DFL_B]);
+                    x.dl[1..DFL_B].copy_from_slice(&o.lp[1..DFL_B]);
+                    x.k = self.k.min((DFL_B - 1) as i32);
+                    x.mtp = false;
+                    self.stats[qu].dfl_rounds += 1;
+                } else {
+                    on_mtp.push(q);
+                }
+            }
+        } else {
+            for &q in on.as_slice() {
+                on_mtp.push(q);
+            }
+        }
         let mut dm = 0;
         let ndraft = self.sm.sess.iter().filter(|&&q| !self.st[q as usize].done).count() as i64;
         let mms = self.mtp_max_sess() as i64;
         let draft_on = self.k > 0 && ndraft > 0 && (wf || (ndraft <= mms && on.len() as i64 <= mms));
         if draft_on {
-            // first-form draft: one step, rows a+1 of each survivor
+            // first-form draft: keep MTP draft KV synced for every survivor (even DSpine2 slots) so C2->C1 transitions are seamless
             self.sd.begin(DRAFT, cur_round, cur_active).event = self.sm.event;
             for i in 0..self.sm.sess.len() {
                 let q = self.sm.sess[i];
@@ -1327,32 +1414,32 @@ impl<E: Engine> Batch<E> {
                 }
             }
         }
-        if draft_on {
-            // the chain carries each survivor's own round class
+        if draft_on && !on_mtp.is_empty() {
+            // the chain carries each survivor's own round class (skipped for DSpine2-backed slots)
             let mut evs = [0i32; MAX_SLOTS];
-            for (j, &q) in on.as_slice().iter().enumerate() {
+            for (j, &q) in on_mtp.as_slice().iter().enumerate() {
                 evs[j] = match self.sm.sess.iter().position(|&s| s == q) {
                     Some(i) => self.sm.ev[i],
                     None => self.sm.event,
                 };
             }
             let t2 = if self.ks.log { Some(Instant::now()) } else { None };
-            let kc = if solo && on.len() == 1 { 0 }
-                else if wf { self.shared_chain_depth(on.as_slice()) }
-                else { self.choose(on.as_slice()) };
-            if solo && on.len() == 1 {
-                self.kchain(on.v[0], evs[0])?;
+            let kc = if solo && on_mtp.len() == 1 { 0 }
+                else if wf { self.shared_chain_depth(on_mtp.as_slice()) }
+                else { self.choose(on_mtp.as_slice()) };
+            if solo && on_mtp.len() == 1 {
+                self.kchain(on_mtp.v[0], evs[0])?;
             } else {
-                self.chain(on.as_slice(), &evs[..on.len()], kc, 1)?;
+                self.chain(on_mtp.as_slice(), &evs[..on_mtp.len()], kc, 1)?;
             }
             if let (Some(t0), Some(t1), Some(t2)) = (t0, t1, t2) {
                 let t3 = Instant::now();
                 ms[1] = (t2 - t1).as_secs_f64() * 1e3;
                 ms[2] = (t3 - t2).as_secs_f64() * 1e3;
-                let nch = if on.is_empty() {
+                let nch = if on_mtp.is_empty() {
                     0
                 } else {
-                    (if solo && on.len() == 1 { self.st[on.v[0] as usize].k } else { kc }) - 1
+                    (if solo && on_mtp.len() == 1 { self.st[on_mtp.v[0] as usize].k } else { kc }) - 1
                 };
                 let mut l = String::new();
                 cfmt!(
@@ -1364,13 +1451,13 @@ impl<E: Engine> Batch<E> {
                     dm,
                     ms[2],
                     nch,
-                    on.len() as i32,
+                    on_mtp.len() as i32,
                     (t3 - t0).as_secs_f64() * 1e3
                 );
                 stderr_line(&l);
             }
         } else {
-            for &q in on.as_slice() {
+            for &q in on_mtp.as_slice() {
                 self.st[q as usize].k = 0;
             }
         }
@@ -1385,6 +1472,55 @@ impl<E: Engine> Batch<E> {
         if sl.pn[j] > 0.0 {
             p.min((sl.pk[j] + sl.prior * p) / (sl.pn[j] + sl.prior)).clamp(0.0, 1.0)
         } else { p.clamp(0.0, 1.0) }
+    }
+
+    fn pld_index_range(&mut self, qu: usize, from: usize, to: usize) {
+        if to < 5 {
+            return;
+        }
+        let end = to - 4;
+        if from >= end {
+            return;
+        }
+        let base = qu * PLD_HT;
+        let toks = &self.st[qu].tokens;
+        for pos in from..end {
+            let h = pld_hash4(toks[pos], toks[pos + 1], toks[pos + 2], toks[pos + 3]);
+            self.pld_ht[base + h] = pos as i32;
+        }
+    }
+
+    /// O(1) full-context hash-indexed PLD lookup over the entire prompt+generation (128K+), falling back to 32K scan.
+    fn pld_match_indexed(&self, qu: usize, tokens: &[i32], max_k: usize) -> (usize, usize, [i32; DFL_B]) {
+        let mut out = [0i32; DFL_B];
+        let limit = max_k.min(DFL_B - 1);
+        let len = tokens.len();
+        if limit == 0 || len < 5 {
+            return (0, 0, out);
+        }
+        let suf4 = &tokens[len - 4..len];
+        if suf4.iter().any(|&t| t != suf4[0]) {
+            let h = pld_hash4(suf4[0], suf4[1], suf4[2], suf4[3]);
+            let pos = self.pld_ht[qu * PLD_HT + h];
+            if pos >= 0 {
+                let p = pos as usize;
+                if p + 4 < len && &tokens[p..p + 4] == suf4 {
+                    let mut n = 4usize;
+                    if p >= 1 && len >= 5 && tokens[p - 1] == tokens[len - 5] {
+                        n = 5;
+                        if p >= 2 && len >= 6 && tokens[p - 2] == tokens[len - 6] {
+                            n = 6;
+                        }
+                    }
+                    let avail = (len - (p + 4)).min(limit);
+                    for j in 1..=avail {
+                        out[j] = tokens[p + 4 + j - 1];
+                    }
+                    return (n, avail, out);
+                }
+            }
+        }
+        Self::pld_match(tokens, max_k)
     }
 
     /// Deterministic in-context prompt-lookup suffix match over the last 32K tokens (zero heap allocations).
@@ -1449,7 +1585,12 @@ impl<E: Engine> Batch<E> {
         for &q in act {
             let q = q as usize;
             let x = &self.st[q];
-            let mtp = x.k.min(self.k).clamp(0, 7) as usize;
+            let use_dfl = x.dfl && !x.mtp && x.dd[1] >= 0;
+            let mtp = if use_dfl {
+                (DFL_B - 1).min(self.dkv.clamp(1, 7) as usize)
+            } else {
+                x.k.min(self.k).clamp(0, 7) as usize
+            };
             let cap = if self.ng.t.is_some() { self.ng.kmax.max(mtp as i32).min(7) as usize } else { mtp };
             let cap = cap.min((self.max_rows - act.len() as i32).max(0) as usize);
             let mut ctx = [0; crate::ngram::NMAX + DFL_B];
@@ -1457,14 +1598,27 @@ impl<E: Engine> Batch<E> {
             let mut len = x.tokens.len() - start;
             ctx[..len].copy_from_slice(&x.tokens[start..]);
             let (pld_n, pld_len, pld_tok) = if self.ng.t.is_some() {
-                Self::pld_match(&x.tokens, cap)
+                self.pld_match_indexed(q, &x.tokens, cap)
             } else {
                 (0, 0, [0i32; DFL_B])
             };
             let mut same = true;
             let mut pld_same = pld_n >= 4 && pld_len > 0;
             for j in 1..=cap {
-                let mp = if same && j <= mtp { Some((x.d[j], self.shared_prob(q, j, self.wf_lp[q][j]))) } else { None };
+                let mp = if same && j <= mtp {
+                    if use_dfl {
+                        let p = if x.dl[j].is_nan() {
+                            self.dsl.rate(j)
+                        } else {
+                            (x.dl[j] as f64).exp().clamp(0.05, 1.0)
+                        };
+                        Some((x.dd[j], p))
+                    } else {
+                        Some((x.d[j], self.shared_prob(q, j, self.wf_lp[q][j])))
+                    }
+                } else {
+                    None
+                };
                 let np = self.ng.t.as_ref().and_then(|t| {
                     if j > self.ng.kmax as usize { return None; }
                     t.next(&ctx[..len]).map(|(v, p)| (v, t.conf(p).clamp(0.0, 1.0)))
@@ -1514,7 +1668,7 @@ impl<E: Engine> Batch<E> {
                 prob[q][j] = p;
                 ng_used[q][j] = ng;
                 pld_used[q][j] = used_pld;
-                same = same && j <= mtp && v == x.d[j];
+                same = same && j <= mtp && v == if use_dfl { x.dd[j] } else { x.d[j] };
                 pld_same = pld_same && j <= pld_len && v == pld_tok[j];
                 ctx[len] = v;
                 len += 1;
@@ -1671,12 +1825,13 @@ impl<E: Engine> Batch<E> {
             let qu = q as usize;
             let x = &self.st[qu];
             cfmt!(l, " %d:%d:%d:%d:", q, kq[qu], aq[qu], nd[qu]);
-            for j in 1..=nd[qu].max(0) as usize {
+            let ndl = (nd[qu].max(0) as usize).min(x.dlm.len().saturating_sub(1));
+            for j in 1..=ndl {
                 let sep = cstr(if j > 1 { "," } else { "" });
                 cfmt!(l, "%s%.6g", sep.as_ptr(), x.dlm[j] as f64);
             }
             cfmt!(l, "@%d", base[qu]);
-            hs = hs.wrapping_mul(0x01000193) ^ SpecLen::hash(Some(&x.dlm), nd[qu], kq[qu]);
+            hs = hs.wrapping_mul(0x01000193) ^ SpecLen::hash(Some(&x.dlm), ndl as i32, kq[qu]);
         }
         let ls = cstr(&l);
         let mut o = String::new();
@@ -1773,7 +1928,9 @@ impl<E: Engine> Batch<E> {
         while a < k && dr[(a + 1) as usize] == self.tm[a as usize] {
             a += 1;
         }
+        let pre_len = self.st[qu].tokens.len();
         let (c, kept) = commit(&mut self.st[qu], &mut self.stats[qu], &self.tm[..(a + 1) as usize]);
+        self.pld_index_range(qu, pre_len.saturating_sub(3), self.st[qu].tokens.len());
         if nk == 0 && !m && self.dsl.on {
             self.dsl.observe(k, a, Some(&self.st[qu].dl), pe);
         }
@@ -2048,7 +2205,7 @@ impl<E: Engine> Batch<E> {
                 }
             }
         }
-        let (pld_n, pld_len, pld_tok) = Self::pld_match(hist, self.ng.kmax as usize);
+        let (pld_n, pld_len, pld_tok) = self.pld_match_indexed(qu, hist, self.ng.kmax as usize);
         if pld_n >= 4 && pld_len as i32 >= self.ng.kmin {
             let (mut e, mut s, mut pk, mut pr, mut pe) = (1.0, 1.0, 0, -1.0, 0.0);
             for j in 1..=(pld_len as i32) {
@@ -2298,7 +2455,8 @@ impl<E: Engine> Batch<E> {
         }
         let (rm, rd) = self.dsel_rates();
         if x.mtp {
-            rm * (1.0 + self.sel.margin) >= rd
+            // Smaller recovery hysteresis (4% vs 15%) so solo sessions snap back to DSpine2 quickly
+            rm * (1.0 + self.sel.margin.min(0.04)) >= rd
         } else {
             rm > rd * (1.0 + self.sel.margin)
         }
@@ -2465,6 +2623,10 @@ impl<E: Engine> Batch<E> {
         x.n = p.prompt.len() as i32;
         x.d.resize(dsize, 0);
         x.dlm.resize(dsize, f32::NAN);
+        let plen = p.prompt.len();
+        let ht_base = qu * PLD_HT;
+        self.pld_ht[ht_base..ht_base + PLD_HT].fill(-1);
+        self.pld_index_range(qu, 0, plen);
         self.sl[qu] = SpecLen::default();
         if p.dflash && self.fresh_spec {
             self.dsl = self.dsl.fresh(); // GR8_S2_FRESH_SPEC
@@ -2749,6 +2911,7 @@ pub(crate) mod tests {
             tm: _,
             td: _,
             tc: _,
+            pld_ht: _,
         } = b;
     }
 

@@ -264,9 +264,9 @@ public:
         }
     }
     bool dfl_ok(unsigned slot) const { return m_.o.dfl_ok && m_.dfl_ok(int(slot)); }
-    int dfl_start(unsigned slot) { require(int(slot) == solo_, "DFlash2 outside the solo path"); return m_.dfl_start(int(slot)); }
+    int dfl_start(unsigned slot) { return m_.dfl_start(int(slot)); }
     s2::DflDrafts dfl(const s2::DflReq& r) {
-        require(r.sess == solo_ && have_main_[r.sess], "DFlash2 step outside the solo path or before a target step");
+        require(r.sess >= 0 && size_t(r.sess) < have_main_.size() && have_main_[r.sess], "DFlash2 step before a target step");
         return m_.dfl(r, sessions_.at(unsigned(r.sess)).sampling);
     }
     void prefill(const Slot& s, const Payload& p, uint32_t first, uint32_t rows) {

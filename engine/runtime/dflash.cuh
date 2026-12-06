@@ -56,7 +56,8 @@ constexpr int NHR = NH / DNR, NKR = NKV / DNR;
 constexpr int NIR = INTER / DNR, NFR = HID / DNR;
 constexpr int KS = REP ? 4 : 1;               // REP: o_proj / down_proj K-slices (TP4's ranks), each its own partial
 constexpr int KO = NH * HD / 4, KD = INTER / 4;   // REP: their K (2048, 3072; Flash 1024, 3072)
-constexpr int RING = 4096, WIN = 2048;
+constexpr int RING = 4096, WIN = 2048, NSLOTS = 8;
+constexpr size_t RING_SLOT = (size_t)L * NKR * RING * HD;
 constexpr int GS = 16, NG = HID / GS, CPO = 4 * NG;    // conv group size, groups, kernel_projection outputs (2 sides x 2 taps)
 constexpr int TOPK = 16, SELR = 256;
 constexpr int NC = 2 * L + 2;                 // 0 fc slices, 1 + 2j / 2 + 2j layer j attention / MLP partial, 2L + 1 head
@@ -64,7 +65,7 @@ constexpr int NPH = NC + 1;                   // phases: phase p ends with the p
 constexpr int SPLIT = 16;                     // attention key splits per head
 constexpr float FEAT_SCALE = 1.f / 64.f;      // target residual -> fp16 features. fc is linear, and k_ctx_norm undoes it
 constexpr unsigned ERR = 0x64000000u;         // drafter fabric wait error word
-enum { C_ROWS, C_POS0, C_Q0, C_LO, C_N };     // device cells
+enum { C_ROWS, C_POS0, C_Q0, C_LO, C_SLOT, C_FOFF, C_N };     // device cells
 static_assert(B <= MX, "the verify step of a block carries B rows, within the row budget (MX = 8, or 32 under DEC_S2)");
 }
 
@@ -78,6 +79,8 @@ struct DflIn
     int lo;                           // lowest position written for this sequence (keys below are never read)
     int tok0;                         // bonus token
     int query;                        // read by the host only: 0 = the context-only graph (no block, no head, no DflOut)
+    int slot;                         // KV ring slot (0..NSLOTS-1)
+    int feat_off;                     // starting row offset inside Dfl::feat_all for multi-session verify steps
     glue::SampleRow srow[dfl::B];     // row r's sampling key (pos = q0 + r); row 0 unused
 };
 struct DflOut
@@ -122,7 +125,8 @@ struct Dfl
     const __half *pred_s4 = nullptr, *succ_s4 = nullptr;
     const int* emb_rows = nullptr;    // dfltest: block row r reads row r of its small embedding table
     // buffers (device)
-    __half* feat = nullptr;           // [B][NT][HID] fp16, FEAT_SCALE x the target residual
+    __half* feat = nullptr;           // [B][NT][HID] fp16, FEAT_SCALE x the target residual (sliced from feat_all)
+    __half* feat_all = nullptr;       // [MX][NT][HID] fp16, all rows tapped by a multi-session target MAIN step
     __half* pf_feat = nullptr;        // [WIN][NT][HID] prompt context rows written by the prefill (this rank's owner rows)
     int pf_lo = 0, pf_hi = 0;         // the prompt positions the prefill taps keep, this request (pf_lo = row 0 of pf_feat)
     u32 *xf_feat = nullptr, *xb_feat = nullptr;
@@ -185,6 +189,7 @@ __global__ void __launch_bounds__(128) k_in(InArgs a)
     {
         *a.stepp = sh.step;
         a.cell[C_ROWS] = sh.ctx_rows; a.cell[C_POS0] = sh.ctx_pos0; a.cell[C_Q0] = sh.q0; a.cell[C_LO] = sh.lo;
+        a.cell[C_SLOT] = sh.slot & (NSLOTS - 1); a.cell[C_FOFF] = sh.feat_off;
     }
     if (t < B)
     {
@@ -192,6 +197,14 @@ __global__ void __launch_bounds__(128) k_in(InArgs a)
         a.qpos[t] = sh.q0 + t;
         a.srow[t] = sh.srow[t];
     }
+}
+// Slice this session's ctx_rows from feat_all[feat_off..feat_off+ctx_rows-1] into feat[0..ctx_rows-1]. grid (HID/256, B, NT), block 256
+__global__ void __launch_bounds__(256) k_feat_gather(const __half* __restrict__ feat_all, const int* __restrict__ cell, __half* __restrict__ feat)
+{
+    const int r = blockIdx.y, s = blockIdx.z, c = blockIdx.x * 256 + threadIdx.x;
+    if (r >= cell[C_ROWS]) return;
+    const int sr = cell[C_FOFF] + r;
+    feat[((size_t)r * NT + s) * HID + c] = feat_all[((size_t)sr * NT + s) * HID + c];
 }
 
 // target residual rows -> fp16 features of tap slot s. grid (HID / 256, M), block 256
@@ -281,11 +294,12 @@ __global__ void __launch_bounds__(128) k_kv(KvArgs a)
     rope_cs(pos, d, a.theta, c, s);
     const __half* row = a.src[j] + (size_t)r * 2 * NKR * HD;
     const size_t slot = (size_t)(pos & (RING - 1)) * HD + d;
+    const size_t soff = (size_t)a.cell[C_SLOT] * RING_SLOT;
     for (int h = 0; h < NKR; ++h)
     {
         const float k = norm_rope(__half2float(row[h * HD + d]), a.knorm[j], a.eps, c, s, sh, rot);
-        a.kr[j][(size_t)h * RING * HD + slot] = __float2half_rn(k);
-        a.vr[j][(size_t)h * RING * HD + slot] = row[(NKR + h) * HD + d];
+        a.kr[j][soff + (size_t)h * RING * HD + slot] = __float2half_rn(k);
+        a.vr[j][soff + (size_t)h * RING * HD + slot] = row[(NKR + h) * HD + d];
     }
 }
 // q rows [B][NHR HD] -> q_norm + RoPE -> fp32 [B][NHR][HD]. grid B, block 128
@@ -312,8 +326,9 @@ __global__ void __launch_bounds__(256) k_attn(AttnArgs a)
     const int hk = h / (NHR / NKR);
     const float4 qv = *reinterpret_cast<const float4*>(a.q + ((size_t)w * NHR + h) * HD + l * 4);
     const float sc = rsqrtf((float)HD);
-    const __half* kb = a.kr + (size_t)hk * RING * HD + l * 4;
-    const __half* vb = a.vr + (size_t)hk * RING * HD + l * 4;
+    const size_t soff = (size_t)a.cell[C_SLOT] * RING_SLOT;
+    const __half* kb = a.kr + soff + (size_t)hk * RING * HD + l * 4;
+    const __half* vb = a.vr + soff + (size_t)hk * RING * HD + l * 4;
     float m = -INFINITY, sum = 0.f, acc[4] = {0.f, 0.f, 0.f, 0.f};
     for (int k = k0; k < k1; ++k)
     {
@@ -1206,6 +1221,7 @@ inline void dfl_build(Dfl& D, const Model& main, const Find& find, const DflMeta
     D.srow = dmalloc<glue::SampleRow>(B);
     auto frag = [&](int k) { return dmalloc<u32>((size_t)k / 16 * 64); };
     D.feat = dmalloc<__half>((size_t)B * NT * HID);
+    D.feat_all = dmalloc<__half>((size_t)MX * NT * HID);
     if (pf) D.pf_feat = dmalloc<__half>((size_t)WIN * NT * HID);
     D.xf_feat = frag(NT * HID); D.xb_feat = frag(NT * HID);
     D.fco = dmalloc<float>((size_t)B * NFR);
@@ -1223,8 +1239,8 @@ inline void dfl_build(Dfl& D, const Model& main, const Find& find, const DflMeta
         D.xf_ctxn = frag(HID); D.xb_ctxn = frag(HID);
     }
     D.kvc = dmalloc<__half>((size_t)L * B * 2 * NKR * HD);
-    D.kring = dmalloc<__half>((size_t)L * NKR * RING * HD);
-    D.vring = dmalloc<__half>((size_t)L * NKR * RING * HD);
+    D.kring = dmalloc<__half>((size_t)NSLOTS * RING_SLOT);
+    D.vring = dmalloc<__half>((size_t)NSLOTS * RING_SLOT);
     D.resid = dmalloc<float>((size_t)B * HID);
     D.x = dmalloc<__half>((size_t)B * HID);
     D.xc = dmalloc<__half>((size_t)B * HID);
@@ -1653,6 +1669,7 @@ inline void dfl_phase(Dfl& D, int p, cudaStream_t st, bool query = true)
     if (p == 0)
     {
         dfl_in(D, st);
+        dflk::k_feat_gather<<<dim3(HID / 256, B, NT), 256, 0, st>>>(D.feat_all, D.cell, D.feat);
         dfl_xfrag(D.feat, NT * HID, D.xf_feat, D.xb_feat, st);
         bind::launch(D.fc, st);
         if constexpr (!REP) k_put_publish<<<1, 128, 0, st>>>(reinterpret_cast<const uint4*>(D.fco), D.f, D.stepp, 0, (int)(dfl_payload(D, 0) / 16), D.tickets);
@@ -1814,9 +1831,9 @@ inline void dfl_tap_launch(Model& m, int i, int M, cudaStream_t st)
     for (int s = 0; s < dfl::NT; ++s)
         if (D->tlayer[s] == m.layers[i].l)
 #if G6_MODEL_FLASH
-            dflk::k_tap_mhc<<<dim3(HID / 256, M), 256, 0, st>>>(m.resid4, D->feat, s);
+            dflk::k_tap_mhc<<<dim3(HID / 256, M), 256, 0, st>>>(m.resid4, D->feat_all, s);
 #else
-            dflk::k_tap<<<dim3(HID / 256, M), 256, 0, st>>>(m.resid, D->feat, s);
+            dflk::k_tap<<<dim3(HID / 256, M), 256, 0, st>>>(m.resid, D->feat_all, s);
 #endif
 }
 // Prefill::dfl_tap hook: after layer i of a prefill sub-batch, this rank's up-to-date rows (its owner rows in the RS form;

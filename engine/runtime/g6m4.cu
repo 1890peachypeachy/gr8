@@ -2795,6 +2795,7 @@ int main(int argc, char** argv)
         uint64_t dfl_req = UINT64_MAX;
         std::array<uint32_t, g6s2::MAX_SESSIONS> slot_prompt{};
         std::array<bool, g6s2::MAX_SESSIONS> slot_whole{};   // GR8_DFL_REUSE: a hit holds every prompt row but the last (no prefill)
+        std::array<int, g6s2::MAX_SESSIONS> dfl_row0{};      // per-slot starting row in Dfl::feat_all from last MAIN step
         u64 s2_dstep = 0;                // the drafter fabric's steps
         cudaStream_t dfl_par_st = st;    // GR8_DRAFT_PAR: the stream of the drafter step in flight
         const bool dfl_tl = R == 0 && knob::s2_roundlog();
@@ -2993,7 +2994,7 @@ int main(int argc, char** argv)
             // use. The locals outlive them and the service
 #define GLM_CAPTURES(X) X(R) X(m) X(D) X(DF) X(st) X(st_par) X(exec_f) X(fabf) X(in_f) X(out_f) X(plan) X(dfl_reuse) \
     X(rtt) X(pool) X(kvt) X(kv_drained) X(kv_drain) X(bind_delay_rank) X(bind_delay_ms) X(dfl_owner) X(dfl_from) \
-    X(slot_prompt) X(slot_whole) X(s2_dstep) X(dfl_par_st) X(dfl_tl) X(dfl_t0) X(rt_told) X(rt_log) X(rt_layers) \
+    X(slot_prompt) X(slot_whole) X(dfl_row0) X(s2_dstep) X(dfl_par_st) X(dfl_tl) X(dfl_t0) X(rt_told) X(rt_log) X(rt_layers) \
     X(rt_gen) X(nd) X(place) X(kv_chunk_pages) X(s2dir)
             GLM_CAPTURES(G6S2_CAPTURE_TYPE)
             uint32_t big = 0;   // GR8_CP_R2_BIG, with GR8_CP_R2
@@ -3336,11 +3337,17 @@ int main(int argc, char** argv)
                 }
                 int on_bucket(bool draft, int ctx) { return nd.on_bucket(draft, ctx); }
                 void on_mode(int old, int next) { nd.on_mode(old, next); }
-                std::vector<int> on_launch(const g6s2::Launch& l) { return nd.on_launch(l); }
+                std::vector<int> on_launch(const g6s2::Launch& l) {
+                    if (l.step.kind == s2::Step::MAIN) {
+                        for (size_t i = 0; i < l.step.sess.size(); ++i)
+                            dfl_row0[l.step.sess[i] & 7] = l.step.row0[i];
+                    }
+                    return nd.on_launch(l);
+                }
                 void on_prefill(const g6s2::Slot& s, const g6s2::Payload& p, uint32_t first, uint32_t rows) { nd.on_prefill(s, p, first, rows); }
                 g6rt::LpRow on_logprob(int row, bool target, int k) { return nd.on_logprob(row, target, k); }
                 float on_draft_lp(int row) { return nd.on_draft_lp(row); }
-                bool on_dfl_ok(int q) { return dfl_owner == q || slot_prompt[q] == 1 || slot_whole[q]; }
+                bool on_dfl_ok(int q) { return dfl_owner == q || slot_prompt[q] == 1 || slot_whole[q] || dfl_reuse; }
                 int on_dfl_start(int q) {    // the offline loop's fill steps: Dfl::pf_feat -> the ring
                     if (dfl_owner != q || DF.pf_hi <= DF.pf_lo) return (int)slot_prompt[q] - 1;
                     const auto t0 = std::chrono::steady_clock::now();
@@ -3350,6 +3357,7 @@ int main(int argc, char** argv)
                         memset(&di, 0, sizeof di);
                         di.step = ++s2_dstep;
                         di.ctx_rows = std::min(dfl::B, DF.pf_hi - c0); di.ctx_pos0 = c0; di.q0 = c0 + di.ctx_rows; di.lo = DF.pf_lo;
+                        di.slot = q & 7; di.feat_off = 0;
                         *in_f = di;
                         dfl_enqueue(fabf, di.step, dfl_fill_sizes(), true);
                         G6RT_CK(cudaGraphLaunch(exec_f[2], st));
@@ -3374,6 +3382,7 @@ int main(int argc, char** argv)
                         memset(&di, 0, sizeof di);
                         di.step = ++s2_dstep;
                         di.ctx_rows = r.rows; di.ctx_pos0 = r.pos0; di.q0 = r.pos0 + r.rows; di.lo = r.lo; di.tok0 = r.tok0; di.query = r.query;
+                        di.slot = r.sess & 7; di.feat_off = dfl_row0[r.sess & 7];
                         const float dtemp = plan.rs ? 0.f : smp.inv_temp;   // rejection sampling: greedy drafts, as dflash_sequence
                         for (int i = 0; i < dfl::B; ++i) di.srow[i] = glue::SampleRow{dtemp, smp.seed, 0u, di.q0 + i, 0, smp.top_p};
                         *in_f = di;
@@ -3629,9 +3638,8 @@ int main(int argc, char** argv)
             }
             // every reachable S2 graph key, captured after the bootstrap (its timeout does not cover the capture) and before
             // the head publishes ready.s2 (Service::run): the all-rank barrier, with no receive timeout, replaces the skew limit
-            // the batched graphs carry no DFlash2 taps (their rows outnumber Dfl::feat's 8); the solo graphs keep them
+            // Dfl::feat_all holds MX=32 rows so batched S2 graphs keep DFlash2/DSpine2 taps enabled for all 8 slots.
             auto* const tap = m.dfl_tap;
-            m.dfl_tap = nullptr;
             // the weights are final once the graphs exist: seal them before the barrier, which absorbs the time it takes
             try
             {
