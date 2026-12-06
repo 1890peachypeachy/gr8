@@ -158,6 +158,15 @@ struct Dfl
     int* tok_out = nullptr;
     float* lp = nullptr;
     unsigned* topp_miss = nullptr;
+    // DSpine2 AdjacentInjection (loaded from dspine2.bin when present)
+    bool dspine = false;
+    bool dspine_ref = false;
+    const __nv_bfloat16* dsp_tg = nullptr;
+    const __nv_bfloat16* dsp_readout[dfl::L] = {};
+    const __nv_bfloat16* dsp_write[dfl::L] = {};
+    const __nv_bfloat16 *dsp_pred_gate = nullptr, *dsp_recv_gate = nullptr, *dsp_msg_w = nullptr, *dsp_bias = nullptr, *dsp_codes = nullptr;
+    __nv_bfloat16 *dsp_xn = nullptr, *dsp_code = nullptr, *dsp_m = nullptr;
+    float *dsp_rms = nullptr, *dsp_p = nullptr, *dsp_q = nullptr, *dsp_s = nullptr, *dsp_v = nullptr;
 };
 
 namespace dflk
@@ -771,6 +780,378 @@ inline g6::FabricDev dfl_local(void* base, int nr, size_t stride)
     f.rank = -1; f.nr = nr; f.ncoll = 0; f.stride = stride;
     return f;
 }
+
+namespace dspk
+{
+constexpr int DSP_R = 1024;
+constexpr int DSP_M = 512;
+constexpr float DSP_SQRT_R = 32.0f;
+constexpr float DSP_BEPS = 1e-6f;
+
+__device__ __forceinline__ float dsp_wsum(float v)
+{
+    #pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    return v;
+}
+
+__device__ __forceinline__ float dsp_bf(uint16_t u)
+{
+    __nv_bfloat16 b;
+    memcpy(&b, &u, 2);
+    return __bfloat162float(b);
+}
+
+__device__ __forceinline__ float dsp_dot8(uint4 a, uint4 b)
+{
+    float s = 0.0f;
+    s = fmaf(dsp_bf(a.x & 0xFFFFu), dsp_bf(b.x & 0xFFFFu), s);
+    s = fmaf(dsp_bf(a.x >> 16),     dsp_bf(b.x >> 16),     s);
+    s = fmaf(dsp_bf(a.y & 0xFFFFu), dsp_bf(b.y & 0xFFFFu), s);
+    s = fmaf(dsp_bf(a.y >> 16),     dsp_bf(b.y >> 16),     s);
+    s = fmaf(dsp_bf(a.z & 0xFFFFu), dsp_bf(b.z & 0xFFFFu), s);
+    s = fmaf(dsp_bf(a.z >> 16),     dsp_bf(b.z >> 16),     s);
+    s = fmaf(dsp_bf(a.w & 0xFFFFu), dsp_bf(b.w & 0xFFFFu), s);
+    s = fmaf(dsp_bf(a.w >> 16),     dsp_bf(b.w >> 16),     s);
+    return s;
+}
+
+__global__ void __launch_bounds__(256) k_dsp_rms_xn(const float* __restrict__ resid, float* __restrict__ rms_out, __nv_bfloat16* __restrict__ xn_out)
+{
+    const int t = blockIdx.x + 1;
+    const int tid = threadIdx.x;
+    const float* r = resid + (size_t)t * HID;
+    float ss = 0.0f;
+    for (int i = tid; i < HID; i += 256) { float v = r[i]; ss = fmaf(v, v, ss); }
+    ss = dsp_wsum(ss);
+    __shared__ float sw[8];
+    if ((tid & 31) == 0) sw[tid >> 5] = ss;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < 8) ? sw[tid] : 0.0f;
+        v = dsp_wsum(v);
+        if (tid == 0) sw[0] = sqrtf(fmaxf(v / (float)HID, 1.17549435e-38f));
+    }
+    __syncthreads();
+    const float rms = sw[0];
+    if (tid == 0) rms_out[t] = rms;
+    const float inv = 1.0f / (rms + DSP_BEPS);
+    __nv_bfloat16* dst = xn_out + (size_t)t * HID;
+    for (int i = tid; i < HID; i += 256) dst[i] = __float2bfloat16_rn(r[i] * inv);
+}
+
+__global__ void __launch_bounds__(256) k_dsp_readout(const __nv_bfloat16* __restrict__ xn, const __nv_bfloat16* __restrict__ w, float* __restrict__ p_out)
+{
+    const int t = blockIdx.y + 1;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 8 + warp;
+    const uint4* xv = reinterpret_cast<const uint4*>(xn + (size_t)t * HID);
+    const uint4* wv = reinterpret_cast<const uint4*>(w + (size_t)r * HID);
+    constexpr int N4 = HID / 8;
+    float acc = 0.0f;
+    for (int i = lane; i < N4; i += 32) acc += dsp_dot8(xv[i], wv[i]);
+    acc = dsp_wsum(acc);
+    if (lane == 0) p_out[(size_t)t * DSP_R + r] = acc;
+}
+
+__global__ void __launch_bounds__(256) k_dsp_code(const float* __restrict__ p_in, const __nv_bfloat16* __restrict__ codes, const int* __restrict__ tok, __nv_bfloat16* __restrict__ code_out)
+{
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    __nv_bfloat16* dst = code_out + (size_t)t * DSP_R;
+    if (t == 0) {
+        const int id = tok[0];
+        const __nv_bfloat16* src = codes + (size_t)id * DSP_R;
+        for (int i = tid; i < DSP_R; i += 256) dst[i] = __float2bfloat16_rn(DSP_SQRT_R * __bfloat162float(src[i]));
+        return;
+    }
+    const float* p = p_in + (size_t)t * DSP_R;
+    float ss = 0.0f;
+    for (int i = tid; i < DSP_R; i += 256) { float v = p[i]; ss = fmaf(v, v, ss); }
+    ss = dsp_wsum(ss);
+    __shared__ float sw[8];
+    if ((tid & 31) == 0) sw[tid >> 5] = ss;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < 8) ? sw[tid] : 0.0f;
+        v = dsp_wsum(v);
+        if (tid == 0) sw[0] = DSP_SQRT_R / (sqrtf(v) + DSP_BEPS);
+    }
+    __syncthreads();
+    const float sc = sw[0];
+    for (int i = tid; i < DSP_R; i += 256) dst[i] = __float2bfloat16_rn(p[i] * sc);
+}
+
+__global__ void __launch_bounds__(256) k_dsp_qsv(const __nv_bfloat16* __restrict__ code, const __nv_bfloat16* __restrict__ wq, const __nv_bfloat16* __restrict__ ws, const __nv_bfloat16* __restrict__ wv, float* __restrict__ q_out, float* __restrict__ s_out, float* __restrict__ v_out)
+{
+    const int t = blockIdx.y;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int m = blockIdx.x * 8 + warp;
+    const uint4* cv = reinterpret_cast<const uint4*>(code + (size_t)t * DSP_R);
+    constexpr int N4 = DSP_R / 8;
+    if (t > 0) {
+        const uint4* qw = reinterpret_cast<const uint4*>(wq + (size_t)m * DSP_R);
+        float a = 0.0f;
+        for (int i = lane; i < N4; i += 32) a += dsp_dot8(cv[i], qw[i]);
+        a = dsp_wsum(a);
+        if (lane == 0) q_out[(size_t)t * DSP_M + m] = a;
+    }
+    if (t < dfl::B - 1) {
+        const uint4* sw = reinterpret_cast<const uint4*>(ws + (size_t)m * DSP_R);
+        const uint4* vw = reinterpret_cast<const uint4*>(wv + (size_t)m * DSP_R);
+        float as = 0.0f, av = 0.0f;
+        for (int i = lane; i < N4; i += 32) {
+            uint4 c = cv[i];
+            as += dsp_dot8(c, sw[i]);
+            av += dsp_dot8(c, vw[i]);
+        }
+        as = dsp_wsum(as); av = dsp_wsum(av);
+        if (lane == 0) {
+            s_out[(size_t)t * DSP_M + m] = as;
+            v_out[(size_t)t * DSP_M + m] = av;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) k_dsp_msg(const float* __restrict__ q, const float* __restrict__ s, const float* __restrict__ v, const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ m_out)
+{
+    const int t = blockIdx.x + 1;
+    for (int i = threadIdx.x; i < DSP_M; i += 256) {
+        float g = 1.0f / (1.0f + __expf(-(q[(size_t)t * DSP_M + i] + s[(size_t)(t - 1) * DSP_M + i] + __bfloat162float(bias[i]))));
+        m_out[(size_t)t * DSP_M + i] = __float2bfloat16_rn(g * v[(size_t)(t - 1) * DSP_M + i]);
+    }
+}
+
+__global__ void __launch_bounds__(256) k_dsp_write_add(const __nv_bfloat16* __restrict__ m_in, const __nv_bfloat16* __restrict__ w, const float* __restrict__ rms_in, float* __restrict__ resid)
+{
+    const int t = blockIdx.y + 1;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int d = blockIdx.x * 8 + warp;
+    const uint4* mv = reinterpret_cast<const uint4*>(m_in + (size_t)t * DSP_M);
+    const uint4* wv = reinterpret_cast<const uint4*>(w + (size_t)d * DSP_M);
+    constexpr int N4 = DSP_M / 8;
+    float acc = 0.0f;
+    for (int i = lane; i < N4; i += 32) acc += dsp_dot8(mv[i], wv[i]);
+    acc = dsp_wsum(acc);
+    if (lane == 0) resid[(size_t)t * HID + d] += rms_in[t] * acc;
+}
+
+__global__ void __launch_bounds__(256) k_dsp_renorm(const float* __restrict__ resid, const __nv_bfloat16* __restrict__ norm_w, float eps, __half* __restrict__ x_out)
+{
+    const int t = blockIdx.x + 1;
+    const int tid = threadIdx.x;
+    const float* r = resid + (size_t)t * HID;
+    float ss = 0.0f;
+    for (int i = tid; i < HID; i += 256) { float v = r[i]; ss = fmaf(v, v, ss); }
+    ss = dsp_wsum(ss);
+    __shared__ float sw[8];
+    if ((tid & 31) == 0) sw[tid >> 5] = ss;
+    __syncthreads();
+    if (tid < 32) {
+        float v = (tid < 8) ? sw[tid] : 0.0f;
+        v = dsp_wsum(v);
+        if (tid == 0) sw[0] = rsqrtf(v / (float)HID + eps);
+    }
+    __syncthreads();
+    const float inv = sw[0];
+    __half* dst = x_out + (size_t)t * HID;
+    for (int i = tid; i < HID; i += 256) dst[i] = __float2half_rn(r[i] * inv * __bfloat162float(norm_w[i]));
+}
+
+struct RefineWalkArgs
+{
+    g6::FabricDev f;
+    const u64* stepp;
+    int c;
+    const float* dsp_q;
+    const __nv_bfloat16* codes;
+    const __nv_bfloat16* pred_gate;
+    const __nv_bfloat16* msg_w;
+    const __nv_bfloat16* bias;
+    const __nv_bfloat16* tg;
+    const int* tok;
+    int* tok_out;
+    float* lp_out;
+};
+
+__global__ void __launch_bounds__(256) k_dsp_refine_walk(RefineWalkArgs a)
+{
+    using namespace dfl;
+    using namespace dflk;
+    __shared__ float s_l[K][TOPK];
+    __shared__ int s_i[K][TOPK];
+    __shared__ float s_code[DSP_R];
+    __shared__ float s_mref[DSP_M];
+    __shared__ float s_sc[TOPK];
+    __shared__ int s_prev;
+
+    const u64 step = *a.stepp;
+    const int t = threadIdx.x, w = t >> 5, l = t & 31;
+    glue::wait_peers(a.f, step, a.c, g6::coll_seq(step, a.c, a.f.ncoll), (size_t)K * TOPK * sizeof(Cand), ERR);
+    if (w < K && l == 0)
+    {
+        float* bl = s_l[w];
+        int* bi = s_i[w];
+        int n = 0;
+        for (int p = 0; p < a.f.nr; ++p)
+        {
+            const Cand* src = reinterpret_cast<const Cand*>(glue::peer_slot(a.f, step, a.c, p)) + (size_t)w * TOPK;
+            for (int k = 0; k < TOPK; ++k)
+            {
+                const Cand x = ldcv_cand(src + k);
+                if (n == TOPK && !cand_before(x.logit, x.id, bl[TOPK - 1], bi[TOPK - 1])) break;
+                int at = n < TOPK ? n++ : TOPK - 1;
+                while (at > 0 && cand_before(x.logit, x.id, bl[at - 1], bi[at - 1])) { bl[at] = bl[at - 1]; bi[at] = bi[at - 1]; --at; }
+                bl[at] = x.logit; bi[at] = x.id;
+            }
+        }
+        bool bad = false;
+        for (int k = 0; k < TOPK; ++k) bi[k] = walk_id(bi[k], glue::VOCAB, bad);
+        if (bad) atomicCAS(a.f.error, 0u, ERR_TOPK | ((unsigned)(w + 1) << 8));
+    }
+    if (t == 0) s_prev = a.tok[0];
+    __syncthreads();
+
+    for (int s = 0; s < K; ++s)
+    {
+        const int r = s + 1;
+        const int prev = s_prev;
+        const __nv_bfloat16* csrc = a.codes + (size_t)prev * DSP_R;
+        for (int i = t; i < DSP_R; i += 256) s_code[i] = DSP_SQRT_R * __bfloat162float(csrc[i]);
+        __syncthreads();
+
+        // Compute M_ref[0..511] across 8 warps (64 rows/warp)
+        const float* qr = a.dsp_q + (size_t)r * DSP_M;
+        for (int m = w; m < DSP_M; m += 8)
+        {
+            const __nv_bfloat16* pw = a.pred_gate + (size_t)m * DSP_R;
+            const __nv_bfloat16* vw = a.msg_w + (size_t)m * DSP_R;
+            float as = 0.0f, av = 0.0f;
+            for (int i = l; i < DSP_R; i += 32) {
+                float c = s_code[i];
+                as = fmaf(c, __bfloat162float(pw[i]), as);
+                av = fmaf(c, __bfloat162float(vw[i]), av);
+            }
+            as = dsp_wsum(as);
+            av = dsp_wsum(av);
+            if (l == 0) {
+                float g = 1.0f / (1.0f + __expf(-(qr[m] + as + __bfloat162float(a.bias[m]))));
+                s_mref[m] = g * av;
+            }
+        }
+        __syncthreads();
+
+        // Score TOPK=16 candidates across 8 warps (2 candidates/warp)
+        for (int cc = w; cc < TOPK; cc += 8)
+        {
+            const int id = s_i[s][cc];
+            const __nv_bfloat16* tgr = a.tg + (size_t)id * DSP_M;
+            float dot = 0.0f;
+            for (int m = l; m < DSP_M; m += 32) dot = fmaf(s_mref[m], __bfloat162float(tgr[m]), dot);
+            dot = dsp_wsum(dot);
+            if (l == 0) s_sc[cc] = s_l[s][cc] + dot;
+        }
+        __syncthreads();
+
+        if (t == 0)
+        {
+            int bk = 0;
+            for (int k = 1; k < TOPK; ++k) if (s_sc[k] > s_sc[bk]) bk = k;
+            float mx = -INFINITY, z = 0.0f;
+            for (int k = 0; k < TOPK; ++k) mx = fmaxf(mx, s_sc[k]);
+            for (int k = 0; k < TOPK; ++k) z += expf(s_sc[k] - mx);
+            s_prev = s_i[s][bk];
+            a.tok_out[r] = s_i[s][bk];
+            a.lp_out[r] = s_sc[bk] - mx - logf(z);
+        }
+        __syncthreads();
+    }
+}
+} // namespace dspk
+
+inline void dfl_load_dspine(Dfl& D, const std::string& dfl_file, int rank)
+{
+    std::string path;
+    if (const char* e = getenv("GR8_DSPINE_BIN"); e && *e) path = e;
+    else {
+        const auto pos = dfl_file.find_last_of('/');
+        path = (pos == std::string::npos ? "." : dfl_file.substr(0, pos)) + "/dspine2.bin";
+    }
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return;
+    char magic[8] = {};
+    const bool ok2 = fread(magic, 1, 8, f) == 8 && memcmp(magic, "DSPINE2\0", 8) == 0;
+    const bool ok3 = memcmp(magic, "DSPINE3\0", 8) == 0;
+    if (!ok2 && !ok3) {
+        fclose(f);
+        die("dspine2.bin: bad magic in " + path);
+    }
+    fseek(f, 0, SEEK_END);
+    const size_t total = (size_t)ftell(f) - 8;
+    fseek(f, 8, SEEK_SET);
+    std::vector<uint8_t> host(total);
+    if (fread(host.data(), 1, total, f) != total) { fclose(f); die("dspine2.bin: short read"); }
+    fclose(f);
+
+    uint8_t* dev = dmalloc<uint8_t>(total);
+    G6RT_CK(cudaMemcpy(dev, host.data(), total, cudaMemcpyHostToDevice));
+    size_t off = 0;
+    auto take = [&](size_t elems) -> const __nv_bfloat16* {
+        const auto* ptr = reinterpret_cast<const __nv_bfloat16*>(dev + off);
+        off += elems * 2;
+        if (off > total) die("dspine2.bin: truncated");
+        return ptr;
+    };
+    for (int j = 0; j < dfl::L; ++j) D.dsp_readout[j] = take((size_t)dspk::DSP_R * HID);
+    for (int j = 0; j < dfl::L; ++j) D.dsp_write[j] = take((size_t)HID * dspk::DSP_M);
+    D.dsp_pred_gate = take((size_t)dspk::DSP_M * dspk::DSP_R);
+    D.dsp_recv_gate = take((size_t)dspk::DSP_M * dspk::DSP_R);
+    D.dsp_msg_w = take((size_t)dspk::DSP_M * dspk::DSP_R);
+    D.dsp_bias = take(dspk::DSP_M);
+    D.dsp_codes = take((size_t)glue::VOCAB * dspk::DSP_R);
+    if (ok3) {
+        D.dsp_tg = take((size_t)glue::VOCAB * dspk::DSP_M);
+        D.dspine_ref = true;
+    }
+
+    D.dsp_xn = dmalloc<__nv_bfloat16>((size_t)dfl::B * HID);
+    D.dsp_rms = dmalloc<float>(dfl::B);
+    D.dsp_p = dmalloc<float>((size_t)dfl::B * dspk::DSP_R);
+    D.dsp_code = dmalloc<__nv_bfloat16>((size_t)dfl::B * dspk::DSP_R);
+    D.dsp_q = dmalloc<float>((size_t)dfl::B * dspk::DSP_M);
+    D.dsp_s = dmalloc<float>((size_t)dfl::B * dspk::DSP_M);
+    D.dsp_v = dmalloc<float>((size_t)dfl::B * dspk::DSP_M);
+    D.dsp_m = dmalloc<__nv_bfloat16>((size_t)dfl::B * dspk::DSP_M);
+    D.dspine = true;
+    fprintf(stderr, "# rank %d: DSpine2 AdjacentInjection%s loaded from %s (%.1f MB)\n", rank, D.dspine_ref ? " + refine() TG" : "", path.c_str(), total / 1e6);
+}
+
+inline void dfl_dspine_inject(Dfl& D, int j, const __nv_bfloat16* next_norm, cudaStream_t st)
+{
+    using namespace dfl;
+    using namespace dspk;
+    k_dsp_rms_xn<<<B - 1, 256, 0, st>>>(D.resid, D.dsp_rms, D.dsp_xn);
+    k_dsp_readout<<<dim3(DSP_R / 8, B - 1), 256, 0, st>>>(D.dsp_xn, D.dsp_readout[j], D.dsp_p);
+    k_dsp_code<<<B, 256, 0, st>>>(D.dsp_p, D.dsp_codes, D.tok, D.dsp_code);
+    k_dsp_qsv<<<dim3(DSP_M / 8, B), 256, 0, st>>>(D.dsp_code, D.dsp_recv_gate, D.dsp_pred_gate, D.dsp_msg_w, D.dsp_q, D.dsp_s, D.dsp_v);
+    k_dsp_msg<<<B - 1, 256, 0, st>>>(D.dsp_q, D.dsp_s, D.dsp_v, D.dsp_bias, D.dsp_m);
+    k_dsp_write_add<<<dim3(HID / 8, B - 1), 256, 0, st>>>(D.dsp_m, D.dsp_write[j], D.dsp_rms, D.resid);
+    k_dsp_renorm<<<B - 1, 256, 0, st>>>(D.resid, next_norm, D.eps, D.x);
+}
+
+inline void dfl_dspine_prep_ref(Dfl& D, int j, cudaStream_t st)
+{
+    using namespace dfl;
+    using namespace dspk;
+    k_dsp_rms_xn<<<B - 1, 256, 0, st>>>(D.resid, D.dsp_rms, D.dsp_xn);
+    k_dsp_readout<<<dim3(DSP_R / 8, B - 1), 256, 0, st>>>(D.dsp_xn, D.dsp_readout[j], D.dsp_p);
+    k_dsp_code<<<B, 256, 0, st>>>(D.dsp_p, D.dsp_codes, D.tok, D.dsp_code);
+    k_dsp_qsv<<<dim3(DSP_M / 8, B), 256, 0, st>>>(D.dsp_code, D.dsp_recv_gate, D.dsp_pred_gate, D.dsp_msg_w, D.dsp_q, D.dsp_s, D.dsp_v);
+}
+
 struct DflMeta { int mask_id = 0, nr = 0, block = 0, layers = 0, window = 0; int tl[dfl::NT] = {}; float theta = 0, eps = 0; bool sel = false; };
 // D.meta (engine/loader-rs/src/dflash2.rs meta_fields): int32 [11 + taps], the target layers at 5..: its length carries
 // the tap count. The drafter's sizes (layers, taps) must be this build's (model_geom.h)
@@ -1117,7 +1498,7 @@ inline size_t dfl_payload(const Dfl& D, int c)
     using namespace dfl;
     if (REP && c < NC - 1) return 0;  // local: no bytes on the fabric (dfl_enqueue skips it)
     if (c == 0) return (size_t)B * NFR * 4;
-    if (c == NC - 1) return D.sel ? (size_t)K * TOPK * sizeof(dflk::Cand) : glue::head_bytes(B, D.nc);
+    if (c == NC - 1) return (D.sel || D.dspine_ref) ? (size_t)K * TOPK * sizeof(dflk::Cand) : glue::head_bytes(B, D.nc);
     return (size_t)B * HID * 2;
 }
 inline std::vector<uint32_t> dfl_sizes(const Dfl& D, bool query)
@@ -1296,6 +1677,7 @@ inline void dfl_phase(Dfl& D, int p, cudaStream_t st, bool query = true)
         else
         {
             dfl_consume(D, p - 1, D.dlt_m, D.ly[j].mbase, D.ly[j + 1].in_norm, st);
+            if (D.dspine) dfl_dspine_inject(D, j, D.ly[j + 1].in_norm, st);
             dfl_attn(D, j + 1, st);
         }
         return;
@@ -1303,14 +1685,17 @@ inline void dfl_phase(Dfl& D, int p, cudaStream_t st, bool query = true)
     if (p == NC - 1)                  // MLP of the last layer in, final norm, head out
     {
         dfl_consume(D, p - 1, D.dlt_m, D.ly[L - 1].mbase, D.norm, st);
+        if (D.dspine_ref) dfl_dspine_prep_ref(D, L - 1, st);
+        else if (D.dspine) dfl_dspine_inject(D, L - 1, D.norm, st);
         if (D.dh2.codes)
         {
-            if (D.sel)
+            if (D.sel || D.dspine_ref)
             {
-                // Selector mode only uses block rows 1..K (skip row 0).
                 head2::launch_front(D.dh2, D.x + HID, HID, D.hlog + D.vn, D.vn, D.vn, K, st);
-                dfl_xfrag(D.x, HID, D.xf_x, D.xb_x, st);
-                bind::launch(D.hproj, st);
+                if (D.sel) {
+                    dfl_xfrag(D.x, HID, D.xf_x, D.xb_x, st);
+                    bind::launch(D.hproj, st);
+                }
                 dflk::k_top_local_sl<<<K, head2::SL, 0, st>>>(dflk::TopSlArgs{D.f, D.stepp, NC - 1, D.dh2.cand, D.dh2.cl, D.vlo, D.tickets + NC - 1});
             }
             else
@@ -1323,10 +1708,12 @@ inline void dfl_phase(Dfl& D, int p, cudaStream_t st, bool query = true)
         {
             bind::launch(D.head.xf_h, st);
             bind::launch(D.head.lm_head, st);
-            if (D.sel)
+            if (D.sel || D.dspine_ref)
             {
-                dfl_xfrag(D.x, HID, D.xf_x, D.xb_x, st);
-                bind::launch(D.hproj, st);
+                if (D.sel) {
+                    dfl_xfrag(D.x, HID, D.xf_x, D.xb_x, st);
+                    bind::launch(D.hproj, st);
+                }
                 dflk::k_top_local<<<K, 1024, 0, st>>>(dflk::TopArgs{D.f, D.stepp, NC - 1, D.hlog, D.vn, D.vlo, D.vn, D.tickets + NC - 1});
             }
             else glue::k_head_local<<<B, 1024, 0, st>>>(dfl_head_args(D));
@@ -1334,7 +1721,13 @@ inline void dfl_phase(Dfl& D, int p, cudaStream_t st, bool query = true)
         return;
     }
     // p == NC: the merge (gr8's head merge in argmax mode, the walk in selector mode), StepOut
-    if (D.sel)
+    if (D.dspine_ref)
+    {
+        const dspk::RefineWalkArgs rwa{D.f, D.stepp, NC - 1, D.dsp_q, D.dsp_codes, D.dsp_pred_gate, D.dsp_msg_w, D.dsp_bias, D.dsp_tg,
+                                       D.tok, D.tok_out, D.lp};
+        dspk::k_dsp_refine_walk<<<1, 256, 0, st>>>(rwa);
+    }
+    else if (D.sel)
     {
         const dflk::WalkArgs wa{D.f, D.stepp, NC - 1, D.hp, D.pred, D.succ, D.pred_q4, D.succ_q4, D.pred_s4, D.succ_s4,
                                 D.tok, D.srow, D.tok_out, D.lp, D.sel_alpha};

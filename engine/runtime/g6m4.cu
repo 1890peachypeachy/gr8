@@ -1054,7 +1054,12 @@ int main(int argc, char** argv)
     DflOut* out_f = nullptr;
     if (dfl)
     {
-        load_image(dpack, dimg, dfl_man, dfl_file, R, hash);
+        std::string eff_dfl_man = dfl_man, eff_dfl_file = dfl_file;
+        if (const char* ddir = getenv("GR8_DSPINE_PACK_DIR"); ddir && *ddir) {
+            eff_dfl_man = std::string(ddir) + "/dflash.r" + std::to_string(R) + ".manifest.json";
+            eff_dfl_file = std::string(ddir) + "/dflash.r" + std::to_string(R) + ".pack";
+        }
+        load_image(dpack, dimg, eff_dfl_man, eff_dfl_file, R, hash);
         const Find dfind = image_find(dpack, dimg);
         const DflMeta meta = dfl_read_meta(dfind);
         if (dfl_sel == 1 && !meta.sel) die("--dflash-sel 1: the drafter pack has no selector");
@@ -1064,6 +1069,7 @@ int main(int argc, char** argv)
         // GR8_DFL_PFCTX=0 (measurement): the drafter gets no prompt context from the prefill and starts at the last prompt token
         const bool pfctx = MP && knob::dfl_pfctx();
         dfl_build(DF, m, dfind, meta, fabf.dev(), dmalloc<u64>(1), dfl_sel < 0 ? meta.sel : dfl_sel == 1, st, pfctx);
+        dfl_load_dspine(DF, eff_dfl_file, R);
         if (dfl_i4)
             dfl_head_i4(DF, D.d.dh_i4 ? D.d.dh_i4 : head_i4_records(m.head_t.lm_head, m.vn, dhead.ks, R, "GR8_DFL_HEAD_I4", st),
                         dhead.tpc, dhead.ks);

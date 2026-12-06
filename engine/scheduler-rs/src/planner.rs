@@ -1527,7 +1527,8 @@ impl<E: Engine> Batch<E> {
     fn shared_verify_ms(&self, m: i32) -> f64 { self.shared_verify_ms_pld(m, false) }
 
     fn shared_verify_ms_pld(&self, m: i32, has_pld: bool) -> f64 {
-        if has_pld && !self.cost.flash {
+        let _ = has_pld;
+        if !self.cost.flash {
             let mf = m as f64;
             if m <= 8 { 41.0 + 4.9 * mf } else { 80.2 + 1.9 * (mf - 8.0) }
         } else {
